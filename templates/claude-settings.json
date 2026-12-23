@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(Bash|Write|Edit|MultiEdit|NotebookEdit)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ruby --disable-gems \"${CLAUDE_PROJECT_DIR:?}\"/.claude/saneprocess/guard.rb",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

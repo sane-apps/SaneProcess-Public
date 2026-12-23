@@ -1,0 +1,10 @@
+# Local output and machine-specific preferences
+outputs/
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
