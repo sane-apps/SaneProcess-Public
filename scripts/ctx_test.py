@@ -198,6 +198,43 @@ class CtxTest(unittest.TestCase):
             if command == "outline":
                 self.assertIn("(2 lines)", out.getvalue())
 
+    def test_multi_file_def_matches_separate_calls_and_keeps_worst_status(self):
+        first = str(self.write("one file.py", PYTHON))
+        second = str(self.write("two.rb", RUBY))
+        absent = str(self.dir / "missing.py")
+
+        def lookup(*args):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = ctx.main(["def", *args, "--max-lines", "2"])
+            return code, out.getvalue(), err.getvalue()
+
+        groups = [[first, "Box.open", "helper"], [second, "Runner.run", "self.build"],
+                  [first, "helper", "helper", "elp"], [absent, "anything"], [second, "run"]]
+        for count, status in ((2, 0), (3, 1), (5, 2)):
+            expected = [lookup(*g) for g in groups[:count]]
+            argv = groups[0] + [word for g in groups[1:count] for word in ["--also", *g]]
+            code, out, err = lookup(*argv)
+            self.assertEqual(code, status)
+            self.assertEqual(out, "".join(row[1] for row in expected))
+            self.assertEqual(err, "".join(row[2] for row in expected))
+
+    def test_multi_file_def_rejects_incomplete_groups_before_reading(self):
+        with mock.patch.object(ctx, "_read_lines") as reader:
+            for extra in (["--also"], ["--also", "other.py"], ["--also", "other.py", "--also", "b", "c"]):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+                    ctx.main(["def", str(Path(ctx.__file__)), "main", *extra])
+                self.assertEqual(exc.exception.code, 2)
+            reader.assert_not_called()
+
+    def test_definition_index_keeps_instance_and_class_methods_in_file_order(self):
+        p = self.write("order.rb", "class C\n  def self.run = 1\n  def run = 2\n  def self.run = 3\nend\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(ctx.main(["def", str(p), "C.run", "self.run"]), 0)
+        lines = [s.strip() for s in out.getvalue().splitlines() if s.startswith("== ")]
+        self.assertEqual([s.split(":")[-1].split()[0] for s in lines], ["2-2", "3-3", "4-4", "2-2", "4-4"])
+
     def test_named_lookup_skips_ranges_for_unrelated_siblings(self):
         p = self.write("many.py", "".join(f"def task_{i}():\n    pass\n" for i in range(800)))
         out = io.StringIO()

@@ -3,7 +3,7 @@
 
   ctx.py refs TERM [TERM...]        Find related tracked files without printing their contents.
   ctx.py outline FILE...            Show declaration ranges.
-  ctx.py def FILE NAME [NAME...]    Read named definitions, e.g. Class.method.
+  ctx.py def FILE NAME [NAME...]    Read definitions. Repeat --also FILE NAME... across files.
   ctx.py run [--no-log] -- CMD...   Print a short summary and preserve the exit status.
 
 Supports Swift, Ruby, Python, JS/TS, shell and Markdown. Treat ranges as
@@ -242,22 +242,34 @@ def cmd_outline(args) -> int:
 
 
 def cmd_def(args) -> int:
-    p = Path(args.file)
+    groups = [(args.file, args.names)] + [(g[0], g[1:]) for g in getattr(args, "also", ())]
+    return max(_print_definitions(path, names, args.max_lines) for path, names in groups)
+
+
+def _print_definitions(filename: str, queries: list[str], max_lines: int) -> int:
+    p = Path(filename)
     if not p.is_file():
-        print(f"{args.file}: not a file", file=sys.stderr)
+        print(f"{filename}: not a file", file=sys.stderr)
         return 2
     lines = _read_lines(p)
-    leaves = {q if q.startswith("self.") else q.rpartition(".")[2] for q in args.names}
-    wanted = set(args.names) | leaves | {f"self.{leaf}" for leaf in leaves}
+    leaves = {q if q.startswith("self.") else q.rpartition(".")[2] for q in queries}
+    wanted = set(queries) | leaves | {f"self.{leaf}" for leaf in leaves}
     decls, _, names = _scan(p, lines, wanted)
+    by_name = {}
+    for decl in decls:
+        by_name.setdefault(decl["name"], []).append(decl)
     rc = 0
-    for want in args.names:
+    for want in queries:
         parent, _, leaf = want.rpartition(".") if "." in want and not want.startswith("self.") else ("", "", want)
-        hits = [d for d in decls if d["name"] in (leaf, want, f"self.{leaf}") and (not parent or d["parent"] == parent
-                                                                                  or d["parent"].endswith(parent))]
+        # Each spelling appears once. Restore source order across class and instance methods.
+        spellings = dict.fromkeys((leaf, want, f"self.{leaf}"))
+        hits = [d for spelling in spellings for d in by_name.get(spelling, ())
+                if not parent or d["parent"].endswith(parent)]
+        if len(hits) > 1:
+            hits.sort(key=lambda d: d["start"])
         if not hits:
             near = sorted(n for n in names if leaf.lower() in n.lower())[:8]
-            print(f"{want}: not found in {args.file}" + (f" (close: {', '.join(near)})" if near else ""))
+            print(f"{want}: not found in {filename}" + (f" (close: {', '.join(near)})" if near else ""))
             rc = 1
             continue
         for d in hits:
@@ -266,15 +278,15 @@ def cmd_def(args) -> int:
             while s > 1 and re.match(r"^\s*(///|#(?!!)|//|@|\*|/\*\*)", lines[s - 2]):
                 s -= 1
             span = e - s + 1
-            print(f"== {args.file}:{s}-{e} {d['kind']} {d['name']}" + (f" (in {d['parent']})" if d["parent"] else ""))
+            print(f"== {filename}:{s}-{e} {d['kind']} {d['name']}" + (f" (in {d['parent']})" if d["parent"] else ""))
             show = range(s, e + 1)
-            if span > args.max_lines:
-                head = args.max_lines * 2 // 3
-                tail = args.max_lines - head
+            if span > max_lines:
+                head = max_lines * 2 // 3
+                tail = max_lines - head
                 show = list(range(s, s + head)) + [None] + list(range(e - tail + 1, e + 1))
             for n in show:
                 if n is None:
-                    print(f"  ... {span - args.max_lines} lines omitted; sed -n '{s + head},{e - tail}p' {args.file}")
+                    print(f"  ... {span - max_lines} lines omitted; sed -n '{s + head},{e - tail}p' {filename}")
                 else:
                     print(f"{n:>6}  {lines[n - 1]}")
     return rc
@@ -472,6 +484,8 @@ def main(argv=None) -> int:
     d = sub.add_parser("def", help="print named definitions")
     d.add_argument("file")
     d.add_argument("names", nargs="+")
+    d.add_argument("--also", action="append", nargs="+", default=[], metavar="ITEM",
+                   help="add FILE NAME [NAME...] in order, repeat for more files")
     d.add_argument("--max-lines", type=int, default=150)
     d.set_defaults(fn=cmd_def)
     r = sub.add_parser("run", help="run quietly, keep the full log")
@@ -489,8 +503,11 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     if args.sub == "run" and (args.tail < 0 or args.max_errors < 0 or args.timeout < 1):
         ap.error("tail and max-errors must be nonnegative, and timeout must be positive")
-    if args.sub == "def" and args.max_lines < 1:
-        ap.error("max-lines must be positive")
+    if args.sub == "def":
+        if args.max_lines < 1:
+            ap.error("max-lines must be positive")
+        if any(len(group) < 2 for group in args.also):
+            ap.error("--also requires a file and at least one name")
     return args.fn(args)
 
 

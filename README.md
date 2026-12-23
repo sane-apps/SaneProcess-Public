@@ -53,12 +53,13 @@ These optional helpers run from the checkout with Python 3.9 or newer. Try them 
 ```bash
 python3 scripts/ctx.py refs cmd_outline cmd_def
 python3 scripts/ctx.py outline scripts/ctx.py
-python3 scripts/ctx.py def scripts/ctx.py cmd_outline --max-lines 18
+python3 scripts/ctx.py def scripts/ctx.py cmd_outline --also scripts/ctx_test.py CtxTest.setUp --max-lines 18
 python3 scripts/ctx.py run --no-log -- python3 -IB scripts/ctx_test.py
 ```
 
 - `refs` asks Git for literal matches across tracked text in the current worktree. It returns counts by file. Dynamic calls, generated files, submodules and untracked code need a separate check.
 - `outline` and `def` show source ranges in Python, Ruby, Swift, JavaScript, TypeScript, shell and Markdown. The ranges are navigation hints. Check the source when syntax is unusual.
+- To read definitions across files, repeat `--also FILE NAME [NAME...]`. Each group prints in order. `--max-lines` applies to each definition. A missing name returns 1. A missing file returns 2 even if a later lookup succeeds.
 - `run` executes a trusted command, folds repeated output and passes through its exit status. Supply arguments separately. A single command string runs in Bash. The default timeout is one hour. Timeout returns 124.
 - By default `run` saves full output under `outputs/ctx-run/` in this checkout. Treat logs as private. It prunes its own logs after seven days or 200 files. Set `CTX_LOG_DIR` to manage retention yourself or use `--no-log`.
 
