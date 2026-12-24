@@ -52,16 +52,20 @@ These optional helpers run from the checkout with Python 3.9 or newer. Try them 
 
 ```bash
 python3 scripts/ctx.py refs cmd_outline cmd_def
+python3 scripts/ctx.py refs --counts -- cmd_outline cmd_def cmd_refs
 python3 scripts/ctx.py outline scripts/ctx.py
 python3 scripts/ctx.py def scripts/ctx.py cmd_outline --also scripts/ctx_test.py CtxTest.setUp --max-lines 18
 python3 scripts/ctx.py run --no-log -- python3 -IB scripts/ctx_test.py
 ```
 
 - `refs` asks Git for literal matches across tracked text in the current worktree. It returns counts by file. Dynamic calls, generated files, submodules and untracked code need a separate check.
+- For several names, `refs --counts -- NAME...` searches once and gives each name its own pair of file and line counts in JSON. It returns 1 if any name is missing and 2 if the search fails. Run plain `refs` on a name to see its files.
+- To get just the names, use `refs --min-files 3 -- NAME...`, `--min-lines 10` or `--missing`. The minimum is inclusive. The JSON array lists each selected name once in argument order. An empty array is a success. Exit 2 means no reliable answer.
 - `outline` and `def` show source ranges in Python, Ruby, Swift, JavaScript, TypeScript, shell and Markdown. The ranges are navigation hints. Check the source when syntax is unusual.
 - To read definitions across files, repeat `--also FILE NAME [NAME...]`. Each group prints in order. `--max-lines` applies to each definition. A missing name returns 1. A missing file returns 2 even if a later lookup succeeds.
 - `run` executes a trusted command, folds repeated output and passes through its exit status. Supply arguments separately. A single command string runs in Bash. The default timeout is one hour. Timeout returns 124.
-- By default `run` saves full output under `outputs/ctx-run/` in this checkout. Treat logs as private. It prunes its own logs after seven days or 200 files. Set `CTX_LOG_DIR` to manage retention yourself or use `--no-log`.
+- By default `run` saves a private, filtered log under `outputs/ctx-run/`. It masks common credential fields and email addresses, replaces lines over 1,048,576 characters with a notice and marks counts above 4,096 distinct errors with a plus sign. Review before sharing. The default directory keeps up to 200 logs for seven days. Set `CTX_LOG_DIR` to manage retention yourself.
+- Use `run --no-log -- CMD` for a summary without a log. For sensitive checks, `run --status-only -- CMD` discards both output streams and prints only the outcome, time and exit code.
 
 From another repository, run these commands using the absolute path to `scripts/ctx.py`. They work without installing any client files.
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Tests for scripts/ctx.py (outline, def, run). No network, no model calls."""
+"""Tests for scripts/ctx.py (refs, outline, def, run). No network, no model calls."""
 import contextlib
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -157,6 +158,152 @@ class CtxTest(unittest.TestCase):
         self.assertIn("1 file omitted", refs("call(", "--limit", "1").stdout)
         self.assertEqual(refs("unmatched").returncode, 1)
         self.assertEqual(refs("a\nb").returncode, 2)
+
+    def test_refs_counts_matches_separate_lookups_in_one_git_scan(self):
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.dir)}
+        for args in (["init", "-q"], ["config", "grep.lineNumber", "true"],
+                     ["config", "grep.column", "true"]):
+            subprocess.run(["git", *args], cwd=self.dir, env=env, check=True, capture_output=True)
+        self.write("a\nb:\x1b.md", "ababa aba private_detail\nbab\n--dash \x1b[0m\n")
+        self.write("c", "aba\nbeta;$(echo) café\n")
+        self.write("binary", "\x00aba\n")
+        self.write(".gitignore", "ignored\n")
+        self.write("ignored", "aba\n")
+        subprocess.run(["git", "add", "."], cwd=self.dir, env=env, check=True, capture_output=True)
+        self.write("untracked", "aba\n")
+        self.write("c", "aba\nbeta;$(echo) café\naba")
+        terms = ["aba", "bab", "ababa", "aba", "--dash", "\x1b[0m", "beta;$(echo)", "café"]
+        expected = {"aba": [2, 3], "bab": [1, 2], "ababa": [1, 1], "--dash": [1, 1],
+                    "\x1b[0m": [1, 1], "beta;$(echo)": [1, 1], "café": [1, 1]}
+        env.update(GIT_DIR=str(self.dir / ".git"), GIT_WORK_TREE=str(self.dir))
+        with mock.patch.dict(os.environ, env, clear=True):
+            stdout = io.StringIO()
+            with mock.patch("subprocess.Popen", wraps=subprocess.Popen) as git, contextlib.redirect_stdout(stdout):
+                self.assertEqual(ctx.main(["refs", "--counts", "--", *terms]), 0)
+            git.assert_called_once()
+            data = json.loads(stdout.getvalue())
+            self.assertEqual(data["counts"], expected)
+            self.assertEqual(data["missing"], [])
+            self.assertEqual(data["fields"], ["files", "lines"])
+            self.assertEqual(len(stdout.getvalue().splitlines()), 1)
+            self.assertNotIn("private_detail", stdout.getvalue())
+            self.assertNotIn("\x1b", stdout.getvalue())
+            self.assertNotIn(".md", stdout.getvalue())
+            for term, (files, lines) in data["counts"].items():
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    self.assertEqual(ctx.main(["refs", "--", term]), 0)
+                self.assertTrue(stdout.getvalue().startswith(f"{files} tracked files, {lines} matching lines "))
+
+    def test_refs_filters_answer_locally_with_one_scan(self):
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.dir)}
+        subprocess.run(["git", "init", "-q"], cwd=self.dir, env=env, check=True, capture_output=True)
+        self.write("one", "aba aba --dash\naba\nab\nsecret\n")
+        self.write("two", "ab --dash\n")
+        subprocess.run(["git", "add", "."], cwd=self.dir, env=env, check=True, capture_output=True)
+        self.write("ignored", "absent\n")
+        terms = ["ab", "absent", "aba", "--dash", "b", "ab", "absent", "void"]
+        env.update(GIT_DIR=str(self.dir / ".git"), GIT_WORK_TREE=str(self.dir))
+        with mock.patch.dict(os.environ, env, clear=True):
+            for mode, expected in [
+                (["--min-files", "2"], ["ab", "--dash", "b"]),
+                (["--min-lines", "4"], ["ab", "b"]),
+                (["--min-lines", "2"], ["ab", "aba", "--dash", "b"]),
+                (["--min-files", "3"], []), (["--missing"], ["absent", "void"]),
+            ]:
+                out = io.StringIO()
+                with mock.patch("subprocess.Popen", wraps=subprocess.Popen) as git, contextlib.redirect_stdout(out):
+                    self.assertEqual(ctx.main(["refs", *mode, "--", *terms]), 0)
+                git.assert_called_once()
+                self.assertEqual(json.loads(out.getvalue()), expected)
+
+    def test_refs_filters_reject_bad_input_and_unavailable_git(self):
+        for args in [("--min-files", "0"), ("--min-lines", "-1"), ("--min-lines", "1.1"),
+                     ("--missing", "--counts"), ("--min-files", "2", "--limit", "1"),
+                     ("--min-lines", "2", "--min-files", "1"), ("--missing",)]:
+            result = subprocess.run([sys.executable, "-IB", ctx.__file__, "refs", *args, "--", "absent"],
+                                    cwd=self.dir, env={"PATH": str(self.dir), "HOME": str(self.dir)},
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual((result.returncode, result.stdout), (2, ""))
+            if args != ("--missing",):
+                self.assertNotIn("search incomplete", result.stderr)
+
+    def test_refs_scan_limits_workers_under_pressure(self):
+        with mock.patch("os.cpu_count", return_value=8):
+            with mock.patch("os.getloadavg", return_value=(6, 0, 0)):
+                self.assertEqual(ctx._scan_threads(), 1)
+            with mock.patch("os.getloadavg", return_value=(0, 0, 0)):
+                self.assertEqual(ctx._scan_threads(), 6)
+            with mock.patch("os.getloadavg", side_effect=OSError):
+                self.assertEqual(ctx._scan_threads(), 1)
+
+    def test_refs_counts_common_paths_keep_dots_literal_and_count_overlaps(self):
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.dir)}
+        subprocess.run(["git", "init", "-q"], cwd=self.dir, env=env, check=True, capture_output=True)
+        self.write("one", "x.y.z x.y.z\nxAyBz\n" * 1000 + "x.y\n--dash\n")
+        self.write("two", "y.z\nsrc/aXb\n")
+        subprocess.run(["git", "add", "."], cwd=self.dir, env=env, check=True, capture_output=True)
+        terms = ["x.y", "y.z", "x.y.z", "x.y", "--dash", "src/a.b"]
+        for extra in [[], ["q" * 1025], ["x.*"]]:
+            result = subprocess.run([sys.executable, "-IB", ctx.__file__, "refs", "--counts", "--", *terms, *extra],
+                                    cwd=self.dir, env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            data = json.loads(result.stdout)
+            self.assertEqual(data["counts"], {"x.y": [1, 1001], "y.z": [2, 1001], "x.y.z": [1, 1000],
+                                              "--dash": [1, 1]})
+            self.assertEqual(data["missing"], ["src/a.b", *extra])
+
+    def test_refs_counts_groups_missing_terms_and_rejects_partial_results(self):
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.dir)}
+        script = str(Path(ctx.__file__).resolve())
+
+        def run(*terms):
+            return subprocess.run([sys.executable, "-IB", script, "refs", "--counts", "--", *terms],
+                                  cwd=self.dir, env=env, capture_output=True, text=True, timeout=10)
+
+        result = run("absent")
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        subprocess.run(["git", "init", "-q"], cwd=self.dir, env=env, check=True, capture_output=True)
+        self.write("tracked", "found\n")
+        subprocess.run(["git", "add", "."], cwd=self.dir, env=env, check=True, capture_output=True)
+        for terms, expected in [([], {}), (["found"], {"found": [1, 1]})]:
+            result = run("a", *terms, "b", "a")
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(json.loads(result.stdout)["missing"], ["a", "b"])
+            self.assertEqual(json.loads(result.stdout)["counts"], expected)
+        for bad in ["a\nb", "\r", ""]:
+            result = run("found", bad)
+            self.assertEqual((result.returncode, result.stdout), (2, ""))
+
+        # A Git warning after a valid hit, an error exit, or a short record invalidates the entire batch.
+        env["PATH"] = str(self.dir) + os.pathsep + env["PATH"]
+        for ending in ["echo sensitive >&2", "exit 2", "printf short", "exit 1", "printf 'file\\000other\\n'"]:
+            self.write("git", "#!/bin/sh\nprintf 'file\\000found\\n'\n" + ending + "\n").chmod(0o700)
+            result = run("found")
+            self.assertEqual((result.returncode, result.stdout), (2, ""))
+            self.assertNotIn("sensitive", result.stderr)
+
+    def test_refs_counts_handles_long_lines_and_embedded_nuls_in_tracked_text(self):
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.dir)}
+        subprocess.run(["git", "init", "-q"], cwd=self.dir, env=env, check=True, capture_output=True)
+        self.write(".gitattributes", "text* diff\nskip -diff\n")
+        self.write("text\nfile", "left " + "x" * 150000 + "\0right\n" + "left right\n" * 10000)
+        self.write("skip", "left right\n")
+        subprocess.run(["git", "add", "."], cwd=self.dir, env=env, check=True, capture_output=True)
+        subdir = self.dir / "nested"
+        subdir.mkdir()
+        result = subprocess.run([sys.executable, "-IB", ctx.__file__, "refs", "--counts", "left", "right"],
+                                cwd=subdir, env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["counts"], {"left": [1, 10001], "right": [1, 10001]})
+        self.assertLess(len(result.stdout), 200)
+
+    def test_refs_counts_cancels_timeout_without_printing_results(self):
+        stdout = io.StringIO()
+        with mock.patch("select.select", side_effect=TimeoutError), contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ctx.main(["refs", "--counts", "term"]), 2)
+        self.assertEqual(stdout.getvalue(), "")
 
     def test_ruby_closers_shared_across_incomplete_declarations(self):
         p = self.write("draft.rb", "module M\n\tdef one\n\t  end\n\tend.call\n\tdef two\n\tend # done\n"
@@ -319,6 +466,187 @@ class CtxTest(unittest.TestCase):
         out = buf.getvalue()
         self.assertIn("271 lines omitted; sed -n", out)
         self.assertLess(len(out.splitlines()), 40)
+
+    def test_run_status_only_sends_streams_nowhere_and_preserves_return_code(self):
+        ctx.LOG_DIR = self.dir / "not-created"
+        for mode, result in (("0", 0), ("7", 7), ("timeout", 124)):
+            script = ("import os, sys, time; print('dummy-out'); print('dummy-err',file=sys.stderr); "
+                      "assert not os.isatty(1) and os.path.samestat(os.fstat(1), os.stat(os.devnull)); "
+                      "time.sleep(4) if sys.argv[1]=='timeout' else sys.exit(int(sys.argv[1]))")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                rc = ctx.main(["run", "--status-only", "--timeout", "1", "--", sys.executable, "-c", script, mode])
+            self.assertEqual(rc, result)
+            self.assertNotIn("dummy", out.getvalue())
+            self.assertIn("output suppressed", out.getvalue())
+            self.assertIn(f"exit {result}", out.getvalue())
+        self.assertFalse(ctx.LOG_DIR.exists())
+
+    def test_run_protects_piped_and_logged_output_without_changing_child_env(self):
+        ctx.LOG_DIR = self.dir / "logs"
+        script = """import os, sys, time
+s = os.environ["TEST_ACCESS_TOKEN"]
+assert s == "dummy-value-in-env"
+print("normal progress 7")
+print("error: inherited " + s)
+print("Authorization: Bearer dummy-auth")
+print("credential " + "dummy-person" + chr(64) + "example.invalid")
+print('{"license_key": "dummy-license-long"}')
+print("client_" + "secret: dummy-derived")
+print("password=" + "dummy-other")
+print("X-Api-Key: dummy-header")
+print("secret_key=" + "dummy-parameter")
+print("--token dummy-argument")
+print("Authorization: Basic dummy-encoded")
+print(chr(27)+"[31mBearer "+chr(27)+"[0mdummy-color")
+print("-"*5+"BEGIN TEST PRIVATE KEY"+"-"*5)
+print("dummy-body")
+print("-"*5+"END TEST PRIVATE KEY"+"-"*5)
+print("a"*65532+"dummy-value", end="", flush=True)
+time.sleep(0.01)
+print("-in-env", flush=True)
+print("stderr survives", file=sys.stderr)
+print("plain error: " + s)
+sys.exit(8)
+"""
+        for opts in (["--no-log"], []):
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"TEST_ACCESS_TOKEN": "dummy-value-in-env"}), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                rc = ctx.main(["run", *opts, "--", sys.executable, "-c", script])
+            self.assertEqual(rc, 8)
+            files = list(ctx.LOG_DIR.glob("*.log"))
+            self.assertEqual(len(files), 0 if opts else 1)
+            for text in [out.getvalue()] + [p.read_text() for p in files]:
+                self.assertIn("stderr survives", text)
+                self.assertIn("[REDACTED]", text)
+                self.assertNotIn("dummy-", text)
+                self.assertNotIn("example.invalid", text)
+                self.assertIn("normal progress 7", text)
+
+    def test_run_bounded_capture_keeps_first_error_last_group_and_unicode(self):
+        ctx.LOG_DIR = self.dir / "logs"
+        script = """import os,sys
+print("error: missing widget",flush=True)
+block=b"build 47\\r\\n"*5000
+for _ in range(100): os.write(1,block)
+os.write(1,"\\nerror: missing widget\\rfinal ✓".encode())
+sys.exit(9)
+"""
+        for opts in ([], ["--no-log"]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = ctx.main(["run", "--tail", "3", *opts, "--", sys.executable, "-c", script])
+            self.assertEqual(rc, 9)
+            self.assertIn("500,004 lines", out.getvalue())
+            self.assertIn("2x error: missing widget", out.getvalue())
+            self.assertTrue(out.getvalue().rstrip().endswith("final ✓"))
+            self.assertLess(len(out.getvalue()), 500)
+        saved, = ctx.LOG_DIR.glob("*.log")
+        self.assertEqual(saved.read_text().count("build 47\n"), 500000)
+
+    def test_run_drops_one_huge_line_then_recovers(self):
+        ctx.LOG_DIR = self.dir / "logs"
+        out = io.StringIO()
+        cmd = "print('never-copy-'+'x'*3000000);print('end of check')"
+        with contextlib.redirect_stdout(out):
+            rc = ctx.main(["run", "--", sys.executable, "-c", cmd])
+        self.assertEqual(rc, 0)
+        saved, = ctx.LOG_DIR.glob("*.log")
+        for text in (out.getvalue(), saved.read_text()):
+            self.assertNotIn("never-copy-", text)
+            self.assertIn("oversized line omitted", text)
+            self.assertIn("end of check", text)
+            self.assertLess(len(text), 500)
+
+    def test_interrupted_cli_stops_only_its_process_group_even_in_status_only_mode(self):
+        import fcntl
+        import signal
+        import time
+
+        code = """import fcntl, os, pathlib, sys, time
+path = pathlib.Path(sys.argv[1])
+with path.open("w") as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    f.write(str(os.getpgrp()))
+    f.flush()
+    time.sleep(15)
+"""
+        for sig, options in ((signal.SIGTERM, ["--status-only"]), (signal.SIGINT, ["--no-log"])):
+            ready = self.dir / ("held-" + str(sig))
+            args = [sys.executable, "-IB", ctx.__file__, "run", *options, "--", sys.executable, "-c", code, str(ready)]
+            runner = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                deadline = time.monotonic() + 5
+                while not (ready.is_file() and ready.stat().st_size):
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.02)
+                runner.send_signal(sig)
+                out, err = runner.communicate(timeout=4)
+                self.assertEqual(runner.returncode, 128 + sig)
+                self.assertNotIn(b"Traceback", err)
+                with ready.open() as f:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                if runner.poll() is None:
+                    runner.kill()
+                if ready.is_file() and ready.stat().st_size:
+                    with ready.open() as f:
+                        try:
+                            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            group = int(f.read())
+                            self.assertGreater(group, 1)
+                            self.assertNotEqual(group, os.getpgrp())
+                            os.killpg(group, signal.SIGKILL)
+                runner.communicate(timeout=4)
+
+    def test_run_child_exits_but_pipe_remains_held(self):
+        out = io.StringIO()
+        script = "import os,time; print('ready',flush=True); time.sleep(8) if os.fork()==0 else os._exit(0)"
+        with contextlib.redirect_stdout(out):
+            rc = ctx.main(["run", "--no-log", "--timeout", "1", "--", sys.executable, "-c", script])
+        self.assertEqual(rc, 124)
+        self.assertIn("ready", out.getvalue())
+        self.assertIn("timed out", out.getvalue())
+
+    def test_runner_only_holds_bounded_diagnostics_and_never_loses_an_early_error(self):
+        stats = ctx._RunStats(2)
+        def errors():
+            for n in range(6000):
+                # Keep the normalized labels distinct after digit folding.
+                yield "error: " + chr(0x4E00 + n)
+            yield "error: " + chr(0x4E00)
+            yield "final line"
+        tail = ctx.collapse(errors(), keep=2, stats=stats)
+        self.assertEqual(len(tail), 2)
+        self.assertLessEqual(len(stats.cache), 1024)
+        self.assertEqual(len(stats.groups), ctx._MAX_ERRORS)
+        self.assertEqual(len(stats.first), 2)
+        summary = stats.format(1, 0.0, None, 1, tail)
+        self.assertIn(f"distinct error lines ({ctx._MAX_ERRORS}+)", summary)
+        self.assertIn("2x error: " + chr(0x4E00), summary)
+        self.assertTrue(summary.endswith("final line"))
+
+    def test_pipe_decoding_and_filtering_do_not_depend_on_chunk_boundaries(self):
+        marker = "test-mask-92"
+        raw = f"build ✓\r\naccess_token: {marker}\nlast {marker}\r\n".encode() + b"invalid \xff"
+        expected = "build ✓\n[REDACTED]\nlast [REDACTED]\ninvalid �"
+        with mock.patch.dict(os.environ, {"BUILD_SECRET": marker}):
+            for i in range(len(raw) + 1):
+                log = io.StringIO()
+                cmd = ctx._CommandOutput(log)
+                got = list(cmd.feed(raw[:i])) + list(cmd.feed(raw[i:], final=True))
+                self.assertEqual(got, expected.splitlines())
+                self.assertEqual(log.getvalue(), expected)
+
+    def test_output_failure_stops_the_owning_process_group(self):
+        ctx.LOG_DIR = self.dir / "logs"
+        with mock.patch.object(ctx._LogFilter, "clean", side_effect=OSError("output failure")), \
+                mock.patch.object(os, "killpg", wraps=os.killpg) as kill:
+            with self.assertRaisesRegex(OSError, "output failure"):
+                ctx.main(["run", "--", sys.executable, "-c", "import time; print('start',flush=True); time.sleep(20)"])
+            self.assertEqual(kill.call_count, 1)
 
     def test_run_groups_errors_keeps_log_and_exit_code(self):
         ctx.LOG_DIR = self.dir / "logs"
